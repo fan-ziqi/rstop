@@ -22,6 +22,7 @@ mod iokit {
         fn IOIteratorNext(iterator: u32) -> u32;
         fn IOObjectRelease(object: u32) -> i32;
         fn IORegistryEntryCreateCFProperty(entry: u32, key: Ref, alloc: Ref, options: u32) -> Ref;
+        fn IORegistryEntryGetChildIterator(entry: u32, plane: *const c_char, it: *mut u32) -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -31,6 +32,10 @@ mod iokit {
         fn CFDictionaryGetTypeID() -> usize;
         fn CFNumberGetTypeID() -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(array: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
+        fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
         fn CFDictionaryGetCount(dictionary: Ref) -> isize;
         fn CFDictionaryGetKeysAndValues(dictionary: Ref, keys: *mut Ref, values: *mut Ref);
         fn CFStringGetCString(text: Ref, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
@@ -75,6 +80,96 @@ mod iokit {
         }
         let value = unsafe { IORegistryEntryCreateCFProperty(entry, key.0, std::ptr::null(), 0) };
         (!value.is_null()).then_some(Owned(value))
+    }
+
+    /// One open `AGXDeviceUserClient`: a process's connection to the GPU.
+    pub struct Client {
+        pub pid: u32,
+        pub api: String,
+        /// GPU time accumulated over every command queue of the client, in nanoseconds.
+        pub gpu_ns: u64,
+    }
+
+    /// `IOUserClientCreator` reads `pid 123, name`.
+    pub fn creator_pid(text: &str) -> Option<u32> {
+        text.strip_prefix("pid ")?
+            .split(',')
+            .next()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// Borrowed from `dictionary`; valid while it lives.
+    fn lookup(dictionary: Ref, key: &str) -> Option<Ref> {
+        let key = CString::new(key).ok()?;
+        let key = Owned(unsafe { CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), UTF8) });
+        let value = unsafe { CFDictionaryGetValue(dictionary, key.0) };
+        (!key.0.is_null() && !value.is_null()).then_some(value)
+    }
+
+    /// Per-process GPU usage: every accelerator's user clients carry the creator's PID and the GPU
+    /// time of each command queue. Readable without privileges, unlike `powermetrics`.
+    pub fn clients() -> Option<Vec<Client>> {
+        let mut accelerators = 0u32;
+        let matching = unsafe { IOServiceMatching(c"IOAccelerator".as_ptr()) };
+        if matching.is_null()
+            || unsafe { IOServiceGetMatchingServices(0, matching, &mut accelerators) } != 0
+        {
+            return None;
+        }
+        let mut clients = Vec::new();
+        loop {
+            let accelerator = unsafe { IOIteratorNext(accelerators) };
+            if accelerator == 0 {
+                break;
+            }
+            let mut children = 0u32;
+            if unsafe {
+                IORegistryEntryGetChildIterator(accelerator, c"IOService".as_ptr(), &mut children)
+            } == 0
+            {
+                loop {
+                    let child = unsafe { IOIteratorNext(children) };
+                    if child == 0 {
+                        break;
+                    }
+                    if let Some(client) = client(child) {
+                        clients.push(client);
+                    }
+                    unsafe { IOObjectRelease(child) };
+                }
+                unsafe { IOObjectRelease(children) };
+            }
+            unsafe { IOObjectRelease(accelerator) };
+        }
+        unsafe { IOObjectRelease(accelerators) };
+        Some(clients)
+    }
+
+    fn client(entry: u32) -> Option<Client> {
+        let pid = creator_pid(&text(property(entry, "IOUserClientCreator")?.0)?)?;
+        let usage = property(entry, "AppUsage")?;
+        if unsafe { CFGetTypeID(usage.0) != CFArrayGetTypeID() } {
+            return None;
+        }
+        let mut api = String::new();
+        let mut gpu_ns = 0u64;
+        for index in 0..unsafe { CFArrayGetCount(usage.0) } {
+            let queue = unsafe { CFArrayGetValueAtIndex(usage.0, index) };
+            if queue.is_null() || unsafe { CFGetTypeID(queue) != CFDictionaryGetTypeID() } {
+                continue;
+            }
+            gpu_ns = gpu_ns.saturating_add(
+                lookup(queue, "accumulatedGPUTime")
+                    .and_then(number)
+                    .map_or(0, |ns| ns.max(0) as u64),
+            );
+            if api.is_empty() {
+                api = lookup(queue, "API").and_then(text).unwrap_or_default();
+            }
+        }
+        Some(Client { pid, api, gpu_ns })
     }
 
     pub fn accelerator_text() -> Option<String> {
@@ -192,6 +287,71 @@ mod metal {
     }
 }
 
+/// GPU time per process between two samples. Clients of one PID are summed; a PID that first
+/// appears after the previous sample started counting from zero, so its whole total is the delta.
+#[cfg(target_os = "macos")]
+mod usage {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    pub struct Process {
+        pub pid: u32,
+        pub api: String,
+        /// Share of the sample interval the process kept the GPU busy; `None` on the first sample.
+        pub percent: Option<u32>,
+    }
+
+    type Totals = HashMap<u32, (String, u64)>;
+    static PREVIOUS: Mutex<Option<(Instant, Totals)>> = Mutex::new(None);
+
+    pub fn sample(clients: Vec<super::iokit::Client>) -> Vec<Process> {
+        let mut totals = Totals::new();
+        for client in clients {
+            let entry = totals.entry(client.pid).or_default();
+            entry.1 = entry.1.saturating_add(client.gpu_ns);
+            if entry.0.is_empty() {
+                entry.0 = client.api;
+            }
+        }
+        let now = Instant::now();
+        let previous = PREVIOUS
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace((now, totals.clone())));
+        let elapsed_ns = previous
+            .as_ref()
+            .map(|(at, _)| now.duration_since(*at).as_nanos() as f64);
+        let mut processes: Vec<_> = totals
+            .into_iter()
+            .filter(|(_, (_, ns))| *ns > 0)
+            .map(|(pid, (api, ns))| Process {
+                pid,
+                api,
+                percent: percent(previous.as_ref().map(|(_, p)| p), pid, ns, elapsed_ns),
+            })
+            .collect();
+        processes.sort_by_key(|p| p.pid);
+        processes
+    }
+
+    pub fn percent(
+        previous: Option<&Totals>,
+        pid: u32,
+        ns: u64,
+        elapsed_ns: Option<f64>,
+    ) -> Option<u32> {
+        let elapsed = elapsed_ns.filter(|e| *e >= 1e7)?;
+        let before = previous?.get(&pid).map_or(0, |(_, ns)| *ns);
+        // Several command queues can overlap, so the sum may exceed the wall time.
+        Some(
+            (ns.saturating_sub(before) as f64 / elapsed * 100.0)
+                .round()
+                .min(100.0) as u32,
+        )
+    }
+}
+
 /// Apple counters are independent of optional system_profiler/powermetrics probes.
 #[cfg(target_os = "macos")]
 pub fn discover(
@@ -200,6 +360,16 @@ pub fn discover(
     let mut extra = std::collections::BTreeMap::new();
     if config.collect_gpu {
         let _ = metal::load();
+        let processes = iokit::clients()
+            .map(|clients| {
+                let rows: Vec<_> = usage::sample(clients)
+                    .into_iter()
+                    .map(|p| json!({"pid":p.pid,"api":p.api,"percent":p.percent}))
+                    .collect();
+                json!({"processes":rows,"sampled_at":crate::collector::unix_time()})
+            })
+            .unwrap_or_else(|| json!({"error":"IOKit GPU clients are unavailable"}));
+        extra.insert("Apple GPU processes".into(), processes);
         let value = match iokit::accelerator_text() {
             Some(output) => Ok(output),
             // Fall back to the tool if the registry cannot be queried directly.
@@ -254,6 +424,28 @@ pub fn merge(snapshot: &mut Snapshot) {
             let limit = metal
                 .filter(|info| info.unified && info.working_set_limit > 0)
                 .map(|info| info.working_set_limit);
+            let processes: Vec<GpuProcess> = snapshot
+                .inventory
+                .extra
+                .get("Apple GPU processes")
+                .and_then(|v| v["processes"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    Some(GpuProcess {
+                        pid: u32::try_from(row["pid"].as_u64()?).ok()?,
+                        utilization: row["percent"].as_u64().map(|v| v as u32),
+                        kind: row["api"].as_str().unwrap_or_default().into(),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            for p in &processes {
+                if let Some(process) = snapshot.processes.iter_mut().find(|q| q.pid == p.pid) {
+                    process.gpu_ids.push(10000);
+                    process.gpu_percent = p.utilization;
+                }
+            }
             snapshot.gpus.push(Gpu {
                 id: 10000,
                 name,
@@ -267,7 +459,8 @@ pub fn merge(snapshot: &mut Snapshot) {
                 memory_total: Some(snapshot.memory.total),
                 unified_memory: unified,
                 memory_limit: limit,
-                process_status: "macOS does not report GPU memory or load per process".into(),
+                processes,
+                process_status: "Per-process GPU load from IOKit GPU time; macOS reports no per-process GPU memory".into(),
                 extra,
                 ..Default::default()
             });
@@ -400,5 +593,32 @@ mod tests {
             assert!(text.contains("\"PerformanceStatistics\" = {"), "{text}");
             assert!(text.contains("\"In use system memory\"="), "{text}");
         }
+    }
+
+    #[test]
+    fn creator_text_yields_the_pid() {
+        assert_eq!(
+            super::iokit::creator_pid("pid 52209, WindowServer"),
+            Some(52209)
+        );
+        assert_eq!(super::iokit::creator_pid("pid 7"), Some(7));
+        assert_eq!(super::iokit::creator_pid("WindowServer"), None);
+    }
+
+    #[test]
+    fn gpu_share_is_the_time_delta_over_the_interval() {
+        use std::collections::HashMap;
+        let before = HashMap::from([(1u32, ("Metal".to_string(), 1_000_000_000u64))]);
+        let share = |pid, ns, elapsed| super::usage::percent(Some(&before), pid, ns, elapsed);
+        assert_eq!(share(1, 1_250_000_000, Some(1e9)), Some(25));
+        // A process that appeared since the last sample counts from zero.
+        assert_eq!(share(2, 500_000_000, Some(1e9)), Some(50));
+        // Overlapping queues cannot exceed 100%; closed clients cannot go negative.
+        assert_eq!(share(1, 9_000_000_000, Some(1e9)), Some(100));
+        assert_eq!(share(1, 10, Some(1e9)), Some(0));
+        // No previous sample, or an interval too short to trust.
+        assert_eq!(super::usage::percent(None, 1, 5, Some(1e9)), None);
+        assert_eq!(share(1, 5, Some(1e6)), None);
+        assert_eq!(share(1, 5, None), None);
     }
 }

@@ -390,7 +390,7 @@ fn gpu_cards(frame: &mut Frame, area: Rect, app: &mut App, p: Palette, card_heig
                 columns[2],
                 vec![
                     Line::from(if gpu.unified_memory {
-                        "No per-process GPU data (macOS)".to_string()
+                        format!("{} processes · load only (macOS)", gpu.processes.len())
                     } else {
                         format!(
                             "{} · fan {} · {} processes",

@@ -829,12 +829,7 @@ pub(super) fn gpu_card(frame: &mut Frame, area: Rect, app: &mut App, p: Palette)
     let navigation = gpu_count > 1 && navigation_width <= footer_width && area.height >= 2;
     let metadata_width =
         footer_width.saturating_sub(if navigation { navigation_width } else { 0 }) as usize;
-    // macOS reports no per-process GPU data, so a count of zero would be misleading.
-    let (long_count, short_count) = if gpu.unified_memory {
-        ("per-process n/a".to_string(), "per-proc n/a".to_string())
-    } else {
-        (format!("{count} processes"), format!("{count} proc"))
-    };
+    let (long_count, short_count) = (format!("{count} processes"), format!("{count} proc"));
     let full_footer = if gpu_count > 1 {
         format!(" {short_count} · {} ·", gpu.backend)
     } else {

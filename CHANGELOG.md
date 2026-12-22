@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.12
+
+- Show per-process GPU load on macOS, read without privileges from IOKit GPU client time; macOS still reports no per-process GPU memory.
+
 ## 0.1.11
 
 - Keep background discovery updates, including macOS GPU polling, from triggering extra telemetry samples and shortening chart history.

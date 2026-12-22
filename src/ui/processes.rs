@@ -80,8 +80,8 @@ pub(super) fn process_table(frame: &mut Frame, area: Rect, app: &mut App, p: Pal
         program_groups(frame, area, app, p);
         return;
     }
-    // macOS exposes GPU load and memory for the whole device only, so the GPU page's process
-    // table can never fill; say so rather than showing an unexplained empty list.
+    // macOS reports per-process GPU load but no per-process memory; an empty table means no process
+    // has used the GPU yet, so say so rather than showing an unexplained empty list.
     if app.view == View::Gpu
         && app.snapshot.gpus.iter().any(|gpu| gpu.unified_memory)
         && app.process_rows().is_empty()
@@ -93,8 +93,8 @@ pub(super) fn process_table(frame: &mut Frame, area: Rect, app: &mut App, p: Pal
         super::visuals::empty(
             frame,
             inner,
-            "No per-process GPU data",
-            "macOS reports GPU load and memory for the whole device only. Press 2 for CPU and memory per process.",
+            "No process is using the GPU",
+            "macOS reports per-process GPU load, not per-process GPU memory. Press 2 for CPU and memory per process.",
             p,
         );
         return;
