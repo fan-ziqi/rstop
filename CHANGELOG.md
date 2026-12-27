@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Exit when the terminal is closed, instead of staying in the background with one CPU core at 100%.
+
 ## 0.1.12
 
 - Show per-process GPU load on macOS, read without privileges from IOKit GPU client time; macOS still reports no per-process GPU memory.

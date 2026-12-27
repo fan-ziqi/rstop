@@ -21,7 +21,8 @@ def check(command, env):
             checks[name] = check_exit(command, env, keys)
         except Exception as error:
             raise RuntimeError(f"Terminal exit check {name} with keys {keys!r}: {error}") from error
-    return {"startup": True, "keyboard_exit": True, "exit_keys": checks,
+    closed_exit = None if os.name == "nt" else check_closed_terminal(command, env)
+    return {"startup": True, "keyboard_exit": True, "closed_terminal_exit": closed_exit, "exit_keys": checks,
             "output_bytes": sum(result["output_bytes"] for result in checks.values())}
 
 
@@ -57,6 +58,45 @@ def check_exit(command, env, keys):
     finally:
         if not closed:
             close()
+
+
+def check_closed_terminal(command, env):
+    """Close the pseudoterminal without quitting; rstop must exit by itself."""
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 44, 140, 0, 0))
+    process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env)
+    os.close(slave)
+    output = b""
+    visible_since = None
+    deadline = time.monotonic() + 20
+    try:
+        while visible_since is None or time.monotonic() - visible_since < 1:
+            assert time.monotonic() < deadline, f"Terminal startup timed out: {output[-4000:]!r}"
+            if select.select([master], [], [], 0.1)[0]:
+                output += os.read(master, 65536)
+            if visible_since is None and b"Overview" in output:
+                visible_since = time.monotonic()
+    except BaseException:
+        process.kill()
+        process.wait(timeout=5)
+        raise
+    finally:
+        os.close(master)
+    try:
+        code = process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+        raise RuntimeError("rstop kept running after its terminal was closed") from None
+    # An error status is fine without a terminal; a signal means that cleanup panicked.
+    assert code >= 0, f"rstop was killed by signal {-code} after its terminal was closed"
+    return True
 
 
 def posix(command, env, output):
