@@ -408,7 +408,11 @@ pub fn run(args: &crate::Args, config: Config, path: PathBuf) -> Result<()> {
     if let Some((_, worker)) = &connection_worker {
         worker.thread().unpark();
     }
-    drop(terminal);
+    // Dropping a terminal with a hidden cursor prints if it cannot show it again,
+    // which panics once the terminal is closed.
+    if terminal.show_cursor().is_err() {
+        std::mem::forget(terminal);
+    }
     drop(guard);
     let _ = sampler.join();
     for worker in discovery_workers {
@@ -424,7 +428,8 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         disable_mouse_capture();
-        ratatui::restore();
+        // Unlike `restore`, this does not print, which panics once the terminal is closed.
+        let _ = ratatui::try_restore();
     }
 }
 

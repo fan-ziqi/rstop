@@ -7,6 +7,12 @@ Esc bytes arrive in one read. Other key parsing is unchanged. An unnecessary
 closure parenthesis is also removed for warning-free builds on Rust 1.95. rstop tests this
 through a real PTY in `scripts/terminal_smoke.py`.
 
-Remove this local patch when the upstream release preserves consecutive Esc keys.
+The Unix mio event source returns an error when the terminal is closed (a read of
+zero bytes) or a read fails. Upstream retries these reads forever
+(https://github.com/crossterm-rs/crossterm/issues/1110). The same script closes a
+PTY to test this.
+
+Remove this local patch when the upstream release preserves consecutive Esc keys
+and stops retrying failed terminal reads.
 
 Vendored text uses LF line endings; upstream Markdown trailing spaces are removed.
