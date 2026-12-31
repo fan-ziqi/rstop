@@ -128,6 +128,55 @@ fn fdinfo_and_full_diskstats_preserve_units_and_field_positions() {
     assert_eq!(disks["nvme0n1"][4], 500);
     assert_eq!(disks["nvme0n1"][10], 1100);
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn msm_adreno_metadata_and_fdinfo_helpers_handle_platform_gpus() {
+    assert_eq!(
+        rstop::gpu::adreno_model_name("qcom,adreno-44050001").as_deref(),
+        Some("Adreno 830")
+    );
+    assert_eq!(
+        rstop::gpu::adreno_model_name("qcom,adreno-43050a01").as_deref(),
+        Some("Adreno (43050a01)")
+    );
+    assert_eq!(rstop::gpu::adreno_model_name("qcom,adreno"), None);
+
+    let (vendor, model) = rstop::gpu::drm_vendor_and_model(
+        "",
+        "",
+        None,
+        "msm_dpu",
+        &["qcom,adreno-44050001".into(), "qcom,adreno".into()],
+    );
+    assert_eq!(vendor, "Qualcomm");
+    assert_eq!(model, "Adreno 830");
+
+    let (vendor, model) = rstop::gpu::drm_vendor_and_model("", "", None, "unknown_drv", &[]);
+    assert_eq!(vendor, "DRM");
+    assert_eq!(model, "DRM");
+
+    assert_eq!(rstop::advanced::drm_driver_aliases("msm_dpu"), vec!["msm"]);
+    assert_eq!(rstop::advanced::drm_driver_aliases("adreno"), vec!["msm"]);
+    assert_eq!(
+        rstop::advanced::drm_driver_aliases("panfrost"),
+        vec!["panfrost"]
+    );
+
+    let msm_fields = parse_fdinfo(
+        "drm-driver:\tmsm\ndrm-client-id:\t286\ndrm-engine-gpu:\t34580128569 ns\ndrm-total-memory:\t958956 KiB\ndrm-shared-memory:\t442288 KiB\ndrm-resident-memory:\t664324 KiB\n",
+    );
+    assert_eq!(
+        rstop::advanced::fdinfo_memory_bytes(&msm_fields),
+        Some(664_324 * 1024)
+    );
+    assert!(!msm_fields.contains_key("drm-pdev"));
+
+    let total_only = parse_fdinfo("drm-driver:\tmsm\ndrm-total-memory:\t12320 KiB\n");
+    assert_eq!(
+        rstop::advanced::fdinfo_memory_bytes(&total_only),
+        Some(12_320 * 1024)
+    );
+}
 #[test]
 fn connection_addresses_decode_ipv4_and_ipv6() {
     assert_eq!(

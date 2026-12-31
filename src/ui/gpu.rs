@@ -167,19 +167,26 @@ pub(super) fn device_info(frame: &mut Frame, app: &mut App, p: Palette) {
     super::panes::draw(frame, area, 2, app, p, gpu_fields);
     app.popup_rect = area;
 }
-/// `used / capacity`; on unified memory the capacity is the GPU working-set limit and the pool is
-/// shared with system RAM, so say so instead of presenting it as separate video memory.
+/// `used / capacity`; on unified memory the pool is shared with system RAM (and when `memory_limit`
+/// is set, capacity is the GPU working-set limit), so say so instead of presenting it as separate
+/// video memory.
 pub(super) fn gpu_memory_text(gpu: &crate::model::Gpu, width: usize) -> String {
     let used = optional_bytes(gpu.memory_used);
     let capacity = optional_bytes(gpu.memory_capacity());
     if !gpu.unified_memory {
         return format!("{used} / {capacity}");
     }
-    let long = format!("{used} / {capacity} limit · shared with RAM");
+    let long = if gpu.memory_limit.is_some() {
+        format!("{used} / {capacity} limit · shared with RAM")
+    } else {
+        format!("{used} / {capacity} · shared with RAM")
+    };
     if long.chars().count() < width {
         long
-    } else {
+    } else if gpu.memory_limit.is_some() {
         format!("{used} / {capacity} limit")
+    } else {
+        format!("{used} / {capacity}")
     }
 }
 
@@ -389,7 +396,7 @@ fn gpu_cards(frame: &mut Frame, area: Rect, app: &mut App, p: Palette, card_heig
                 frame,
                 columns[2],
                 vec![
-                    Line::from(if gpu.unified_memory {
+                    Line::from(if gpu.vendor == "Apple" && gpu.unified_memory {
                         format!("{} processes · load only (macOS)", gpu.processes.len())
                     } else {
                         format!(

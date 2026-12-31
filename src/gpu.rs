@@ -485,6 +485,181 @@ impl GpuCollector {
 }
 
 #[cfg(target_os = "linux")]
+pub fn drm_vendor_and_model(
+    vendor_id: &str,
+    device_id: &str,
+    product_name: Option<&str>,
+    driver_name: &str,
+    compatible: &[String],
+) -> (&'static str, String) {
+    let vendor_name = match vendor_id {
+        "0x1002" => "AMD",
+        "0x8086" => "Intel",
+        "0x10de" => "NVIDIA",
+        "0x5143" => "Qualcomm",
+        "0x14e4" => "Broadcom",
+        "0x13b5" => "Arm",
+        _ => {
+            if compatible
+                .iter()
+                .any(|c| c.starts_with("qcom,adreno") || c.starts_with("qcom,sm"))
+                || matches!(driver_name, "adreno" | "msm" | "msm_dpu")
+            {
+                "Qualcomm"
+            } else if compatible.iter().any(|c| c.starts_with("arm,mali"))
+                || matches!(driver_name, "panfrost" | "panthor" | "lima")
+            {
+                "Arm"
+            } else {
+                "DRM"
+            }
+        }
+    };
+    let model = product_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !device_id.is_empty() {
+                format!("{vendor_name} {device_id}")
+            } else if let Some(adreno) = compatible.iter().find_map(|c| adreno_model_name(c)) {
+                adreno
+            } else if vendor_name == "Qualcomm"
+                && matches!(driver_name, "adreno" | "msm" | "msm_dpu")
+            {
+                "Adreno".into()
+            } else {
+                vendor_name.into()
+            }
+        });
+    (vendor_name, model)
+}
+
+#[cfg(target_os = "linux")]
+pub fn adreno_model_name(compatible: &str) -> Option<String> {
+    let chip_id = compatible.strip_prefix("qcom,adreno-")?;
+    if chip_id.is_empty() {
+        return None;
+    }
+    let name = match chip_id.to_ascii_lowercase().as_str() {
+        "44050001" => "Adreno 830".into(),
+        id => format!("Adreno ({id})"),
+    };
+    Some(name)
+}
+
+#[cfg(target_os = "linux")]
+fn read_compatible(uevent_text: &str, of_node: &std::path::Path) -> Vec<String> {
+    let mut items = vec![];
+    if let Ok(raw) = std::fs::read(of_node.join("compatible")) {
+        for part in raw.split(|b| *b == 0) {
+            if let Ok(s) = std::str::from_utf8(part) {
+                let s = s.trim();
+                if !s.is_empty() && !items.iter().any(|existing| existing == s) {
+                    items.push(s.to_string());
+                }
+            }
+        }
+    }
+    for line in uevent_text.lines() {
+        if let Some((key, value)) = line.split_once('=')
+            && key.starts_with("OF_COMPATIBLE_")
+            && key != "OF_COMPATIBLE_N"
+        {
+            let value = value.trim();
+            if !value.is_empty() && !items.iter().any(|existing| existing == value) {
+                items.push(value.to_string());
+            }
+        }
+    }
+    items
+}
+
+#[cfg(target_os = "linux")]
+fn paired_platform_gpu(
+    display_device: &std::path::Path,
+    driver_name: &str,
+) -> Option<std::path::PathBuf> {
+    use std::fs;
+    if !matches!(driver_name, "msm_dpu" | "msm") {
+        return None;
+    }
+    let display_module = fs::canonicalize(display_device.join("driver/module")).ok()?;
+    let adreno_driver = std::path::Path::new("/sys/bus/platform/drivers/adreno");
+    let adreno_module = fs::canonicalize(adreno_driver.join("module")).ok()?;
+    if adreno_module != display_module {
+        return None;
+    }
+    let mut entries: Vec<_> = fs::read_dir(adreno_driver)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !fs::symlink_metadata(&path).ok()?.file_type().is_symlink() {
+                return None;
+            }
+            let target = fs::canonicalize(&path).ok()?;
+            if target.join("devfreq").is_dir() || target.join("of_node").exists() {
+                Some(target)
+            } else {
+                None
+            }
+        })
+        .collect();
+    entries.sort();
+    entries.into_iter().next()
+}
+
+#[cfg(target_os = "linux")]
+fn read_devfreq(
+    gpu_device: &std::path::Path,
+) -> (Option<u32>, Option<u32>, Option<u32>, Option<String>) {
+    use std::{fs, path::Path};
+    fn read(path: impl AsRef<Path>) -> Option<String> {
+        fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    }
+    fn number(path: impl AsRef<Path>) -> Option<u64> {
+        read(path)?.parse().ok()
+    }
+    let Some(dir) = fs::read_dir(gpu_device.join("devfreq"))
+        .ok()
+        .and_then(|mut entries| entries.find_map(Result::ok))
+        .map(|e| e.path())
+    else {
+        return (None, None, None, None);
+    };
+    let cur = number(dir.join("cur_freq")).map(|hz| (hz / 1_000_000) as u32);
+    let min = number(dir.join("min_freq")).map(|hz| (hz / 1_000_000) as u32);
+    let max = number(dir.join("max_freq")).map(|hz| (hz / 1_000_000) as u32);
+    let governor = read(dir.join("governor"));
+    (cur, min, max, governor)
+}
+
+#[cfg(target_os = "linux")]
+fn soc_gpu_temperature(hwmon_root: &std::path::Path) -> Option<u32> {
+    use std::fs;
+    let mut max_millic: Option<u64> = None;
+    for entry in fs::read_dir(hwmon_root).ok()?.flatten() {
+        let path = entry.path();
+        let name = fs::read_to_string(path.join("name"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !name.starts_with("gpuss") {
+            continue;
+        }
+        if let Some(millic) = fs::read_to_string(path.join("temp1_input"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            && millic > 0
+        {
+            max_millic = Some(max_millic.map_or(millic, |m| m.max(millic)));
+        }
+    }
+    max_millic.map(|n| (n / 1000) as u32)
+}
+
+#[cfg(target_os = "linux")]
 fn sysfs_gpus(first_id: u32) -> Vec<Gpu> {
     use std::{fs, path::Path};
     fn read(path: impl AsRef<Path>) -> Option<String> {
@@ -511,78 +686,121 @@ fn sysfs_gpus(first_id: u32) -> Vec<Gpu> {
         if vendor == "0x10de" && first_id > 0 {
             continue;
         }
-        let vendor_name = match vendor.as_str() {
-            "0x1002" => "AMD",
-            "0x8086" => "Intel",
-            "0x10de" => "NVIDIA",
-            "0x5143" => "Qualcomm",
-            "0x14e4" => "Broadcom",
-            "0x13b5" => "Arm",
-            _ => "DRM",
-        };
-        let hwmon = fs::read_dir(device.join("hwmon"))
+        let driver_name = fs::read_link(device.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let paired_gpu = paired_platform_gpu(&device, &driver_name);
+        let metric_device = paired_gpu.as_deref().unwrap_or(&device);
+        let uevent = read(metric_device.join("uevent")).unwrap_or_default();
+        let compatible = read_compatible(&uevent, &metric_device.join("of_node"));
+        let device_id = read(device.join("device")).unwrap_or_default();
+        let product_name = read(device.join("product_name"));
+        let (vendor_name, model) = drm_vendor_and_model(
+            &vendor,
+            &device_id,
+            product_name.as_deref(),
+            &driver_name,
+            &compatible,
+        );
+        let hwmon = fs::read_dir(metric_device.join("hwmon"))
             .ok()
             .and_then(|mut d| d.next())
             .and_then(Result::ok)
-            .map(|e| e.path());
+            .map(|e| e.path())
+            .or_else(|| {
+                fs::read_dir(device.join("hwmon"))
+                    .ok()
+                    .and_then(|mut d| d.next())
+                    .and_then(Result::ok)
+                    .map(|e| e.path())
+            });
         let temp = hwmon
             .as_ref()
             .and_then(|p| number(p.join("temp1_input")))
-            .map(|n| (n / 1000) as u32);
+            .map(|n| (n / 1000) as u32)
+            .or_else(|| {
+                (vendor_name == "Qualcomm"
+                    && matches!(driver_name.as_str(), "adreno" | "msm" | "msm_dpu"))
+                .then(|| soc_gpu_temperature(Path::new("/sys/class/hwmon")))
+                .flatten()
+            });
         let power = hwmon
             .as_ref()
             .and_then(|p| number(p.join("power1_average")))
             .map(|n| n as f32 / 1e6);
-        let model = read(device.join("product_name")).unwrap_or_else(|| {
-            format!(
-                "{} {}",
-                vendor_name,
-                read(device.join("device")).unwrap_or_default()
-            )
-        });
+        let (devfreq_cur, devfreq_min, devfreq_max, devfreq_governor) = read_devfreq(metric_device);
+        let clock_mhz = number(card.path().join("gt_cur_freq_mhz"))
+            .map(|n| n as u32)
+            .or(devfreq_cur);
+        let unified_memory = vendor == "0x5143"
+            || (vendor_name == "Qualcomm"
+                && matches!(driver_name.as_str(), "adreno" | "msm" | "msm_dpu"));
+        let mut extra = std::collections::BTreeMap::from([
+            (
+                "pci_bus_id".into(),
+                serde_json::json!(
+                    fs::canonicalize(&device)
+                        .ok()
+                        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                ),
+            ),
+            (
+                "shared_memory_used_bytes".into(),
+                serde_json::json!(number(device.join("mem_info_gtt_used"))),
+            ),
+            (
+                "shared_memory_total_bytes".into(),
+                serde_json::json!(number(device.join("mem_info_gtt_total"))),
+            ),
+            (
+                "pcie_link_speed".into(),
+                serde_json::json!(read(device.join("current_link_speed"))),
+            ),
+            (
+                "pcie_link_width".into(),
+                serde_json::json!(read(device.join("current_link_width"))),
+            ),
+        ]);
+        if let Some(gpu_dev) = paired_gpu
+            .as_ref()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        {
+            extra.insert("gpu_device".into(), serde_json::json!(gpu_dev));
+        }
+        if let Some(gpu_drv) = paired_gpu
+            .as_ref()
+            .and_then(|p| fs::read_link(p.join("driver")).ok())
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        {
+            extra.insert("gpu_driver".into(), serde_json::json!(gpu_drv));
+        }
+        if let Some(compat) = compatible.first() {
+            extra.insert("compatible".into(), serde_json::json!(compat));
+        }
+        if let Some(max_mhz) = devfreq_max {
+            extra.insert("max_graphics_clock_mhz".into(), serde_json::json!(max_mhz));
+        }
+        if let Some(min_mhz) = devfreq_min {
+            extra.insert("min_graphics_clock_mhz".into(), serde_json::json!(min_mhz));
+        }
+        if let Some(gov) = devfreq_governor {
+            extra.insert("devfreq_governor".into(), serde_json::json!(gov));
+        }
         gpus.push(Gpu {
             id: first_id + gpus.len() as u32,
             name: model,
             vendor: vendor_name.into(),
             backend: "DRM sysfs".into(),
-            driver: fs::read_link(device.join("driver"))
-                .ok()
-                .and_then(|p| {
-                    p.file_name().map(|s| {
-                        format!(
-                            "{} / kernel {}",
-                            s.to_string_lossy(),
-                            sysinfo::System::kernel_version().unwrap_or_default()
-                        )
-                    })
-                })
-                .unwrap_or_default(),
-            extra: std::collections::BTreeMap::from([
-                (
-                    "pci_bus_id".into(),
-                    serde_json::json!(
-                        fs::canonicalize(&device)
-                            .ok()
-                            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-                    ),
-                ),
-                (
-                    "shared_memory_used_bytes".into(),
-                    serde_json::json!(number(device.join("mem_info_gtt_used"))),
-                ),
-                (
-                    "shared_memory_total_bytes".into(),
-                    serde_json::json!(number(device.join("mem_info_gtt_total"))),
-                ),
-                (
-                    "pcie_link_speed".into(),
-                    serde_json::json!(read(device.join("current_link_speed"))),
-                ),
-                (
-                    "pcie_link_width".into(),
-                    serde_json::json!(read(device.join("current_link_width"))),
-                ),
-            ]),
+            driver: if driver_name.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{driver_name} / kernel {}",
+                    sysinfo::System::kernel_version().unwrap_or_default()
+                )
+            },
+            extra,
             uuid: fs::canonicalize(&device)
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -592,7 +810,8 @@ fn sysfs_gpus(first_id: u32) -> Vec<Gpu> {
             memory_total: number(device.join("mem_info_vram_total")),
             temperature: temp,
             power_watts: power,
-            clock_mhz: number(card.path().join("gt_cur_freq_mhz")).map(|n| n as u32),
+            clock_mhz,
+            unified_memory,
             process_status: "DRM fdinfo readable clients; engine counters require two samples"
                 .into(),
             ..Gpu::default()

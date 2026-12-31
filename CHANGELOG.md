@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.13
+
+- Detect Qualcomm Adreno GPUs on mainline Linux `msm` / `msm_dpu` + `adreno` drivers, reading core clocks from `devfreq`, hotspot temperature from `gpuss*` `hwmon` thermal zones, and unified-memory/utilization telemetry from `msm` DRM `fdinfo` without `drm-pdev`.
+- Support per-process GPU memory and utilization tracking for platform/SoC DRM drivers that omit `drm-pdev` and report `drm-resident-memory` / `drm-total-memory`.
+- Fix unified-memory UI labels so Linux unified-memory GPUs without a working-set limit display `shared with RAM` accurately instead of macOS-specific wording.
+
 ## 0.1.12
 
 - Show per-process GPU load on macOS, read without privileges from IOKit GPU client time; macOS still reports no per-process GPU memory.

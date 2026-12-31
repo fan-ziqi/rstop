@@ -443,8 +443,28 @@ impl Advanced {
         if cards.is_empty() {
             return;
         }
+        // Build unique drm-driver -> gpu_id lookup for platform/SoC DRM drivers that omit drm-pdev.
+        let mut by_driver: HashMap<String, Option<u32>> = HashMap::new();
+        for gpu in s.gpus.iter().filter(|g| g.backend.contains("sysfs")) {
+            let drv = gpu.driver.split_whitespace().next().unwrap_or_default();
+            if drv.is_empty() {
+                continue;
+            }
+            for alias in drm_driver_aliases(drv) {
+                by_driver
+                    .entry(alias.to_string())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(gpu.id));
+            }
+        }
         let drm_fds = crate::connections::drm_fds();
         let mut next = HashMap::new();
+        let mut global_seen_clients = HashSet::<(u32, String)>::new();
+        let mut global_engine_util = HashMap::<u32, f64>::new();
+        let mut global_engine_sampled = HashSet::<u32>::new();
+        let mut global_private_mem = HashMap::<u32, u64>::new();
+        let mut global_shared_mem_max = HashMap::<u32, u64>::new();
+        let mut global_has_mem = HashSet::<u32>::new();
         for process in &mut s.processes {
             let mut seen = HashSet::new();
             let mut engines = BTreeMap::new();
@@ -460,17 +480,30 @@ impl Advanced {
                 let Some(client) = fields.get("drm-client-id") else {
                     continue;
                 };
-                let Some(pci) = fields.get("drm-pdev") else {
-                    continue;
+                let (id, device_key) = match fields.get("drm-pdev") {
+                    Some(pci) => {
+                        let Some(&id) = cards.get(pci) else {
+                            continue;
+                        };
+                        (id, pci.clone())
+                    }
+                    None => {
+                        let Some(drv) = fields.get("drm-driver") else {
+                            continue;
+                        };
+                        let Some(Some(id)) = by_driver.get(drv).copied() else {
+                            continue;
+                        };
+                        (id, format!("drm:{drv}"))
+                    }
                 };
-                let Some(&id) = cards.get(pci) else {
-                    continue;
-                };
-                if !seen.insert((pci.clone(), client.clone())) {
+                if !seen.insert((device_key.clone(), client.clone())) {
                     continue;
                 }
+                let is_new_global_client = global_seen_clients.insert((id, client.clone()));
                 ids.insert(id);
                 clients.push(json!({"gpu_id":id,"fields":fields}));
+                let mut client_max_engine: Option<f64> = None;
                 for (key, value) in &fields {
                     if key.starts_with("drm-engine-") && !key.starts_with("drm-engine-capacity-") {
                         let Some(ns) = value
@@ -482,7 +515,7 @@ impl Advanced {
                         };
                         let identity = (
                             process.pid,
-                            format!("{}:{pci}:{client}", process.start_time),
+                            format!("{}:{device_key}:{client}", process.start_time),
                             key.clone(),
                         );
                         if let Some((old, at)) = self.drm.get(&identity) {
@@ -494,6 +527,8 @@ impl Advanced {
                                 .unwrap_or(1.0)
                                 .max(1.0);
                             let util = (util / capacity).clamp(0.0, 100.0);
+                            client_max_engine =
+                                Some(client_max_engine.map_or(util, |m| m.max(util)));
                             let key = format!("GPU{id} {}", key.trim_start_matches("drm-engine-"));
                             let sum =
                                 engines.get(&key).and_then(Value::as_f64).unwrap_or(0.0) + util;
@@ -510,13 +545,27 @@ impl Advanced {
                         next.insert(identity, (ns, now));
                     }
                 }
+                if is_new_global_client && let Some(util) = client_max_engine {
+                    global_engine_sampled.insert(id);
+                    *global_engine_util.entry(id).or_default() += util;
+                }
                 // resident-vram is preferable; memory-vram is an older fdinfo alias.
-                if let Some(value) = fields
-                    .get("drm-resident-vram")
-                    .or_else(|| fields.get("drm-memory-vram"))
-                    && let Some(bytes) = crate::discovery::parse_size(value)
-                {
+                // Unified-memory SoC drivers (e.g. msm) report resident-memory / total-memory.
+                if let Some(bytes) = fdinfo_memory_bytes(&fields) {
                     *gpu_memory.entry(id).or_default() += bytes;
+                    if is_new_global_client {
+                        let shared = fields
+                            .get("drm-shared-memory")
+                            .and_then(|v| crate::discovery::parse_size(v))
+                            .unwrap_or(0);
+                        let private = bytes.saturating_sub(shared);
+                        *global_private_mem.entry(id).or_default() += private;
+                        global_shared_mem_max
+                            .entry(id)
+                            .and_modify(|m| *m = (*m).max(shared))
+                            .or_insert(shared);
+                        global_has_mem.insert(id);
+                    }
                 }
                 if !process.gpu_ids.contains(&id) {
                     process.gpu_ids.push(id);
@@ -568,8 +617,41 @@ impl Advanced {
                 }
             }
         }
+        for gpu in &mut s.gpus {
+            if !gpu.backend.contains("sysfs") {
+                continue;
+            }
+            if gpu.unified_memory && gpu.memory_total.is_none() && s.memory.total > 0 {
+                gpu.memory_total = Some(s.memory.total);
+            }
+            if gpu.utilization.is_none() && global_engine_sampled.contains(&gpu.id) {
+                let util = global_engine_util.get(&gpu.id).copied().unwrap_or(0.0);
+                gpu.utilization = Some(util.round().clamp(0.0, 100.0) as u32);
+            }
+            if gpu.memory_used.is_none() && global_has_mem.contains(&gpu.id) {
+                let private = global_private_mem.get(&gpu.id).copied().unwrap_or(0);
+                let shared = global_shared_mem_max.get(&gpu.id).copied().unwrap_or(0);
+                gpu.memory_used = Some(private.saturating_add(shared));
+            }
+        }
         self.drm = next;
     }
+}
+#[cfg(target_os = "linux")]
+pub fn drm_driver_aliases(driver: &str) -> Vec<&str> {
+    match driver {
+        "msm_dpu" | "adreno" | "msm" => vec!["msm"],
+        other => vec![other],
+    }
+}
+#[cfg(target_os = "linux")]
+pub fn fdinfo_memory_bytes(fields: &BTreeMap<String, String>) -> Option<u64> {
+    fields
+        .get("drm-resident-vram")
+        .or_else(|| fields.get("drm-memory-vram"))
+        .or_else(|| fields.get("drm-resident-memory"))
+        .or_else(|| fields.get("drm-total-memory"))
+        .and_then(|value| crate::discovery::parse_size(value))
 }
 pub fn parse_fdinfo(text: &str) -> BTreeMap<String, String> {
     text.lines()

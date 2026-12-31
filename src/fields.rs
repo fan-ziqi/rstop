@@ -139,8 +139,10 @@ pub fn gpu(gpu: &Gpu, filter: &str) -> Vec<Field> {
     if let Some((used, capacity)) = gpu.memory_used.zip(gpu.memory_capacity()) {
         rows.push((
             "3 · Memory".into(),
-            if gpu.unified_memory {
+            if gpu.unified_memory && gpu.memory_limit.is_some() {
                 "memory free (within GPU limit, shared with RAM)".into()
+            } else if gpu.unified_memory {
+                "memory free (shared with RAM)".into()
             } else {
                 "memory free".into()
             },
